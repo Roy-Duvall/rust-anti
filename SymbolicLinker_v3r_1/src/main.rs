@@ -10,8 +10,7 @@ use winapi::shared::winerror::S_OK;
 use winapi::shared::wtypesbase::CLSCTX_INPROC_SERVER;
 use winapi::um::combaseapi::{CoCreateInstance, CoTaskMemFree};
 use winapi::um::shobjidl::{
-    FOS_FILEMUSTEXIST, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FOS_SHAREAWARE,
-    IFileOpenDialog,
+    IFileOpenDialog, FOS_FILEMUSTEXIST, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FOS_SHAREAWARE,
 };
 use winapi::um::shobjidl_core::{
     CLSID_FileOpenDialog, IShellItem, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH,
@@ -44,9 +43,7 @@ fn is_elevated() -> bool {
             return false;
         }
 
-        let mut elevation = TOKEN_ELEVATION {
-            TokenIsElevated: 0,
-        };
+        let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
         let mut return_length = 0;
         let success = GetTokenInformation(
             token,
@@ -237,8 +234,7 @@ fn pick_folder(parent: &nwg::Window, title: &str, current_path: &str) -> Option<
                 let mut path_ptr: PWSTR = std::ptr::null_mut();
                 let hr = (&mut *result_item).GetDisplayName(SIGDN_FILESYSPATH, &mut path_ptr);
                 let hr = if hr != S_OK {
-                    (&mut *result_item)
-                        .GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING, &mut path_ptr)
+                    (&mut *result_item).GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING, &mut path_ptr)
                 } else {
                     hr
                 };
@@ -285,7 +281,8 @@ fn pick_file(parent: &nwg::Window, title: &str, current_path: &str) -> Option<St
         let folder_to_set = if !current_path.trim().is_empty() {
             let p = Path::new(current_path.trim());
             if p.is_file() {
-                p.parent().map(|parent| parent.to_string_lossy().to_string())
+                p.parent()
+                    .map(|parent| parent.to_string_lossy().to_string())
             } else if p.is_dir() {
                 Some(current_path.trim().to_string())
             } else {
@@ -326,8 +323,7 @@ fn pick_file(parent: &nwg::Window, title: &str, current_path: &str) -> Option<St
                 let mut path_ptr: PWSTR = std::ptr::null_mut();
                 let hr = (&mut *result_item).GetDisplayName(SIGDN_FILESYSPATH, &mut path_ptr);
                 let hr = if hr != S_OK {
-                    (&mut *result_item)
-                        .GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING, &mut path_ptr)
+                    (&mut *result_item).GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING, &mut path_ptr)
                 } else {
                     hr
                 };
@@ -521,7 +517,8 @@ impl App {
                             if is_reparse_point(&target) {
                                 if overwrite {
                                     let _ = std::fs::remove_file(&target);
-                                    if std::os::windows::fs::symlink_file(entry_path, &target).is_ok()
+                                    if std::os::windows::fs::symlink_file(entry_path, &target)
+                                        .is_ok()
                                     {
                                         file_count += 1;
                                     } else {
@@ -565,7 +562,8 @@ impl App {
                                 if is_reparse_point(&target) {
                                     if overwrite {
                                         let _ = std::fs::remove_file(&target);
-                                        if std::os::windows::fs::symlink_file(&path, &target).is_ok()
+                                        if std::os::windows::fs::symlink_file(&path, &target)
+                                            .is_ok()
                                         {
                                             file_count += 1;
                                         } else {
@@ -723,7 +721,9 @@ fn main() {
         .size((750, 830))
         .position((pos_x, pos_y))
         .title("Symbolic Link Creator v3r.1 - with Editable Templates")
-        .flags(nwg::WindowFlags::WINDOW | nwg::WindowFlags::VISIBLE | nwg::WindowFlags::MINIMIZE_BOX)
+        .flags(
+            nwg::WindowFlags::WINDOW | nwg::WindowFlags::VISIBLE | nwg::WindowFlags::MINIMIZE_BOX,
+        )
         .build(&mut window)
         .expect("Failed to create main window");
 
@@ -1023,7 +1023,8 @@ fn main() {
                     app.recurse_cb.set_enabled(true);
                 } else {
                     app.recurse_cb.set_enabled(false);
-                    app.recurse_cb.set_check_state(nwg::CheckBoxState::Unchecked);
+                    app.recurse_cb
+                        .set_check_state(nwg::CheckBoxState::Unchecked);
                 }
                 app.update_preview();
             }
@@ -1138,7 +1139,8 @@ fn main() {
                             } else if path.is_file() {
                                 app.source_type_cb.set_selection(Some(0)); // File
                                 app.recurse_cb.set_enabled(false);
-                                app.recurse_cb.set_check_state(nwg::CheckBoxState::Unchecked);
+                                app.recurse_cb
+                                    .set_check_state(nwg::CheckBoxState::Unchecked);
                             }
                             app.update_preview();
                         }

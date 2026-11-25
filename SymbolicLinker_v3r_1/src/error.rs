@@ -8,8 +8,14 @@ use std::path::PathBuf;
 /// accurately instead of being collapsed into a single error or, worse, a success.
 #[derive(Debug)]
 pub enum AppError {
-    Io { path: PathBuf, source: std::io::Error },
-    Json { path: PathBuf, source: serde_json::Error },
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    Json {
+        path: PathBuf,
+        source: serde_json::Error,
+    },
     /// The source path is missing or is the wrong kind of item for the selected mode.
     Validation(String),
     /// Source and destination trees overlap; linking would mutate the source.
@@ -22,11 +28,17 @@ pub enum AppError {
 
 impl AppError {
     pub fn io(path: impl Into<PathBuf>, source: std::io::Error) -> Self {
-        AppError::Io { path: path.into(), source }
+        AppError::Io {
+            path: path.into(),
+            source,
+        }
     }
 
     pub fn json(path: impl Into<PathBuf>, source: serde_json::Error) -> Self {
-        AppError::Json { path: path.into(), source }
+        AppError::Json {
+            path: path.into(),
+            source,
+        }
     }
 }
 

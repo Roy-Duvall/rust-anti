@@ -11,5 +11,13 @@
 pub mod config;
 pub mod elevation;
 pub mod error;
+pub mod executor;
+pub mod linker;
+pub mod reparse;
+
+#[cfg(test)]
+mod test_support;
 
 pub use error::AppError;
+pub use executor::{execute_plan, LinkSummary};
+pub use linker::{LinkMode, LinkPlan, PlanRequest, PlannedAction, SkipReason};

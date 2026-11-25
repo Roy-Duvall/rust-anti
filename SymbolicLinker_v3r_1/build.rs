@@ -21,8 +21,7 @@ fn main() {
     let manifest_dir = PathBuf::from(
         std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR is always set by cargo"),
     );
-    let out_dir =
-        PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR is always set by cargo"));
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR is always set by cargo"));
 
     let manifest = manifest_dir.join("resources").join("app.manifest");
     let icon = manifest_dir.join("..").join("symlnk1.ico");

@@ -31,11 +31,17 @@ pub struct LoadedTemplates {
 
 impl LoadedTemplates {
     fn empty() -> Self {
-        LoadedTemplates { templates: empty_templates(), warning: None }
+        LoadedTemplates {
+            templates: empty_templates(),
+            warning: None,
+        }
     }
 
     fn fallback(warning: impl Into<String>) -> Self {
-        LoadedTemplates { templates: empty_templates(), warning: Some(warning.into()) }
+        LoadedTemplates {
+            templates: empty_templates(),
+            warning: Some(warning.into()),
+        }
     }
 }
 
@@ -64,11 +70,7 @@ pub fn load_templates_from(path: &Path) -> LoadedTemplates {
         Ok(content) => content,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return LoadedTemplates::empty(),
         Err(err) => {
-            return LoadedTemplates::fallback(format!(
-                "Could not read {}: {}",
-                path.display(),
-                err
-            ))
+            return LoadedTemplates::fallback(format!("Could not read {}: {}", path.display(), err))
         }
     };
 
@@ -88,7 +90,10 @@ pub fn load_templates_from(path: &Path) -> LoadedTemplates {
     };
 
     match <Templates>::try_from(parsed) {
-        Ok(templates) => LoadedTemplates { templates, warning: None },
+        Ok(templates) => LoadedTemplates {
+            templates,
+            warning: None,
+        },
         Err(parsed) => LoadedTemplates::fallback(format!(
             "{} holds {} saved paths but exactly {} are expected. Starting with empty templates.",
             path.display(),
@@ -109,8 +114,8 @@ pub fn save_templates_to(path: &Path, templates: &Templates) -> Result<(), AppEr
     })?;
     std::fs::create_dir_all(parent).map_err(|e| AppError::io(parent, e))?;
 
-    let json = serde_json::to_string_pretty(templates.as_slice())
-        .map_err(|e| AppError::json(path, e))?;
+    let json =
+        serde_json::to_string_pretty(templates.as_slice()).map_err(|e| AppError::json(path, e))?;
 
     let temp_path = path.with_extension("json.tmp");
     write_and_sync(&temp_path, json.as_bytes()).map_err(|e| AppError::io(&temp_path, e))?;
@@ -163,7 +168,10 @@ mod tests {
         let dir = tempdir().unwrap();
         let loaded = load_templates_from(&templates_path_in(dir.path()));
         assert_eq!(loaded.templates, empty_templates());
-        assert!(loaded.warning.is_none(), "a first run is not a problem worth reporting");
+        assert!(
+            loaded.warning.is_none(),
+            "a first run is not a problem worth reporting"
+        );
     }
 
     #[test]
@@ -173,7 +181,10 @@ mod tests {
         std::fs::write(&path, r#"["a","b","c","d","e","f","g","h","i"]"#).unwrap();
 
         let loaded = load_templates_from(&path);
-        assert_eq!(loaded.templates, templates_of(&["a", "b", "c", "d", "e", "f", "g", "h", "i"]));
+        assert_eq!(
+            loaded.templates,
+            templates_of(&["a", "b", "c", "d", "e", "f", "g", "h", "i"])
+        );
         assert!(loaded.warning.is_none());
     }
 
@@ -186,7 +197,10 @@ mod tests {
         let loaded = load_templates_from(&path);
         assert_eq!(loaded.templates, empty_templates());
         let warning = loaded.warning.expect("wrong entry count must be reported");
-        assert!(warning.contains("3 saved paths"), "unexpected warning: {warning}");
+        assert!(
+            warning.contains("3 saved paths"),
+            "unexpected warning: {warning}"
+        );
     }
 
     #[test]
@@ -204,8 +218,9 @@ mod tests {
     fn save_templates_writes_nine_utf8_entries() {
         let dir = tempdir().unwrap();
         let path = templates_path_in(dir.path());
-        let templates =
-            templates_of(&["one", "two", "three", "four", "five", "six", "seven", "eight", "nine"]);
+        let templates = templates_of(&[
+            "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+        ]);
 
         save_templates_to(&path, &templates).unwrap();
 
@@ -227,7 +242,10 @@ mod tests {
             .map(|e| e.file_name())
             .filter(|name| name.to_string_lossy().ends_with(".tmp"))
             .collect();
-        assert!(leftovers.is_empty(), "temporary files left behind: {leftovers:?}");
+        assert!(
+            leftovers.is_empty(),
+            "temporary files left behind: {leftovers:?}"
+        );
     }
 
     #[test]

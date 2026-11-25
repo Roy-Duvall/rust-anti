@@ -1,7 +1,20 @@
 [package]
 name = "SymbolicLinker_v3r_1"
-version = "3.1.0"
+version = "3.2.0"
 edition = "2021"
+
+# The logic lives in a library so it can be unit tested. See build.rs for why the
+# binary target carries the elevation manifest and the library does not.
+[lib]
+name = "symlinker_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "SymbolicLinker_v3r_1"
+path = "src/main.rs"
+# No test harness for the GUI shell: it is built with the requireAdministrator
+# manifest and cargo would fail to launch it (os error 740).
+test = false
 
 [dependencies]
 native-windows-gui = { version = "1.0.13", features = ["all"] }
@@ -18,11 +31,22 @@ winapi = { version = "0.3.9", features = [
 windows-sys = { version = "0.59", features = [
     "Win32_Security",
     "Win32_System_Threading",
+    "Win32_System_IO",
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Shell"
 ] }
 
+[dev-dependencies]
+tempfile = "3"
+
 [build-dependencies]
-winres = "0.1"
+embed-resource = "3.0"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

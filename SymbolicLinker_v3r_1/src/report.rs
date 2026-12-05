@@ -64,7 +64,10 @@ impl LinkSummary {
             }
         };
 
-        if let Some(hint) = self.network_share_hint() {
+        if let Some(hint) = self
+            .network_share_hint()
+            .or_else(|| self.unsupported_filesystem_hint())
+        {
             report.body = format!("{hint}\n\n{}", report.body);
         }
         report
@@ -72,20 +75,37 @@ impl LinkSummary {
 
     /// Whether a failure was a reparse-point creation refused on a remote share.
     ///
-    /// `CreateSymbolicLink` returns `ERROR_PRIVILEGE_NOT_HELD` (1314) both when this
-    /// process is not elevated *and* when the destination is on another computer whose
-    /// administrator group this account is not in. The Win32 text cannot tell the two
-    /// apart, so the path decides which explanation the user needs.
+    /// A share can refuse with `ERROR_PRIVILEGE_NOT_HELD` (1314) or with
+    /// `ERROR_INVALID_FUNCTION` (1), depending on how the SMB stack rejects the request.
+    /// The Win32 text cannot tell either from a local problem, so the path decides which
+    /// explanation the user needs.
     fn network_share_hint(&self) -> Option<&'static str> {
-        let refused_on_a_share = self
-            .failures
-            .iter()
-            .any(|failure| is_network_path(&failure.path) && is_privilege_denied(&failure.message));
+        let refused_on_a_share = self.failures.iter().any(|failure| {
+            is_network_path(&failure.path)
+                && (is_privilege_denied(&failure.message) || is_invalid_function(&failure.message))
+        });
         refused_on_a_share.then_some(
             "Cannot create symbolic links on a network share.\n\n\
              Windows only allows this for an account with administrator rights on the \
              computer that hosts the share. Choose a destination on a local drive, or \
              create the links on the machine that hosts the share.",
+        )
+    }
+
+    /// Whether a local destination's file system rejected the link outright.
+    ///
+    /// `ERROR_INVALID_FUNCTION` from `CreateSymbolicLink` on a local path means the volume
+    /// does not implement reparse points — exFAT and FAT32 never do. Elevation cannot fix
+    /// this; only an NTFS or ReFS destination can hold a symbolic link.
+    fn unsupported_filesystem_hint(&self) -> Option<&'static str> {
+        let unsupported = self.failures.iter().any(|failure| {
+            !is_network_path(&failure.path) && is_invalid_function(&failure.message)
+        });
+        unsupported.then_some(
+            "The destination drive does not support symbolic links.\n\n\
+             Windows can only create them on NTFS or ReFS. Drives formatted as exFAT or \
+             FAT32 cannot hold symbolic links, even when the app runs as administrator. \
+             Choose a destination on an NTFS or ReFS drive.",
         )
     }
 
@@ -183,6 +203,11 @@ fn is_network_path(path: &Path) -> bool {
 /// The Win32 privilege failure, whichever way it reaches us.
 fn is_privilege_denied(message: &str) -> bool {
     message.contains("os error 1314") || message.contains("privilege is not held")
+}
+
+/// `ERROR_INVALID_FUNCTION`, which a file system returns when it has no reparse support.
+fn is_invalid_function(message: &str) -> bool {
+    message.contains("(os error 1)")
 }
 
 /// Why a skip with no v2.8 counterpart reads the way it does.
@@ -444,6 +469,67 @@ mod tests {
         assert!(
             !report.body.contains("network share"),
             "got: {}",
+            report.body
+        );
+    }
+
+    /// The second real-world case: `D:` is an exFAT external drive. exFAT and FAT32 do
+    /// not implement reparse points, so `CreateSymbolicLink` fails with
+    /// `ERROR_INVALID_FUNCTION` (1) even though the process is elevated and the drive is
+    /// local. The raw text ("Incorrect function") is useless on its own.
+    #[test]
+    fn filesystem_without_reparse_support_gets_an_actionable_hint() {
+        let summary = LinkSummary {
+            failures: vec![Failure {
+                path: PathBuf::from(r"D:\To fix\copy.jpg"),
+                message: "Incorrect function. (os error 1)".to_string(),
+            }],
+            ..Default::default()
+        };
+        let report = summary.report(LinkMode::Directory { recursive: false });
+        assert_eq!(report.title, "Operation Failed");
+        assert_eq!(report.severity, Severity::Error);
+        assert!(
+            report
+                .body
+                .starts_with("The destination drive does not support symbolic links."),
+            "got: {}",
+            report.body
+        );
+        assert!(
+            report.body.contains("NTFS or ReFS"),
+            "the hint must name supported file systems, got: {}",
+            report.body
+        );
+        assert!(
+            report.body.contains("os error 1"),
+            "the underlying error must stay visible, got: {}",
+            report.body
+        );
+    }
+
+    /// On a UNC path the same "Incorrect function" is a property of the share, not of a
+    /// local exFAT/FAT32 volume, so the network explanation must win.
+    #[test]
+    fn network_invalid_function_is_blamed_on_the_share() {
+        let summary = LinkSummary {
+            failures: vec![Failure {
+                path: PathBuf::from(r"\\server\share\file.txt"),
+                message: "Incorrect function. (os error 1)".to_string(),
+            }],
+            ..Default::default()
+        };
+        let report = summary.report(LinkMode::File);
+        assert!(
+            report
+                .body
+                .starts_with("Cannot create symbolic links on a network share."),
+            "got: {}",
+            report.body
+        );
+        assert!(
+            !report.body.contains("NTFS or ReFS"),
+            "a share must not be blamed on the local file system, got: {}",
             report.body
         );
     }

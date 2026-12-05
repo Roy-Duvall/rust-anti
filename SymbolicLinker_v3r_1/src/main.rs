@@ -2,9 +2,13 @@
 
 use native_windows_gui as nwg;
 use std::cell::RefCell;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::rc::Rc;
-use walkdir::WalkDir;
+use symlinker_core::config::{empty_templates, load_templates, save_templates};
+use symlinker_core::elevation::{is_elevated, ELEVATION_ERROR_TEXT, ELEVATION_ERROR_TITLE};
+use symlinker_core::linker::plan_links;
+use symlinker_core::report::Severity;
+use symlinker_core::{execute_plan, LinkMode, PlanRequest};
 use winapi::shared::ntdef::PWSTR;
 use winapi::shared::winerror::S_OK;
 use winapi::shared::wtypesbase::CLSCTX_INPROC_SERVER;
@@ -29,35 +33,6 @@ extern "system" {
     ) -> winapi::shared::ntdef::HRESULT;
 }
 
-// Check if running with elevated Administrator privileges
-fn is_elevated() -> bool {
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows_sys::Win32::Security::{
-        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
-    };
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-
-    unsafe {
-        let mut token: HANDLE = std::ptr::null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
-            return false;
-        }
-
-        let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
-        let mut return_length = 0;
-        let success = GetTokenInformation(
-            token,
-            TokenElevation,
-            &mut elevation as *mut _ as *mut _,
-            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
-            &mut return_length,
-        );
-
-        CloseHandle(token);
-        success != 0 && elevation.TokenIsElevated != 0
-    }
-}
-
 // Display native Win32 MessageBox
 fn show_message(parent: Option<&nwg::ControlHandle>, title: &str, message: &str, icon: u32) {
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -72,58 +47,13 @@ fn show_message(parent: Option<&nwg::ControlHandle>, title: &str, message: &str,
     }
 }
 
-// Configuration persistence for templates (%APPDATA%\SymbolicLinkCreator\templates.json)
-fn get_config_path() -> Option<(PathBuf, PathBuf)> {
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        let dir = PathBuf::from(appdata).join("SymbolicLinkCreator");
-        let file = dir.join("templates.json");
-        Some((dir, file))
-    } else {
-        None
+// Map a report's severity onto the matching Win32 message-box icon.
+fn icon_of(severity: Severity) -> u32 {
+    match severity {
+        Severity::Info => MB_ICONINFORMATION,
+        Severity::Warning => MB_ICONWARNING,
+        Severity::Error => MB_ICONERROR,
     }
-}
-
-fn load_saved_templates() -> [String; 9] {
-    let mut defaults: [String; 9] = Default::default();
-    if let Some((_, file)) = get_config_path() {
-        if file.exists() {
-            if let Ok(content) = std::fs::read_to_string(&file) {
-                if let Ok(arr) = serde_json::from_str::<Vec<String>>(&content) {
-                    for (i, val) in arr.into_iter().take(9).enumerate() {
-                        defaults[i] = val;
-                    }
-                }
-            }
-        }
-    }
-    defaults
-}
-
-fn save_saved_templates(templates: &[String; 9]) -> Result<(), String> {
-    if let Some((dir, file)) = get_config_path() {
-        if !dir.exists() {
-            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        }
-        let json = serde_json::to_string_pretty(templates).map_err(|e| e.to_string())?;
-        std::fs::write(&file, json).map_err(|e| e.to_string())?;
-        Ok(())
-    } else {
-        Err("Could not determine %APPDATA% directory".to_string())
-    }
-}
-
-// Check if a path is a Windows Reparse Point (symlink / junction)
-fn is_reparse_point(path: &Path) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
-        (meta.file_attributes() & 0x400) != 0
-    } else {
-        false
-    }
-}
-
-fn is_symlink_or_exists(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok()
 }
 
 // Win32 GroupBox creation helper
@@ -176,7 +106,7 @@ fn pick_folder(parent: &nwg::Window, title: &str, current_path: &str) -> Option<
             std::ptr::null_mut(),
             CLSCTX_INPROC_SERVER,
             &IFileOpenDialog::uuidof(),
-            std::mem::transmute(&mut dialog),
+            (&mut dialog as *mut *mut IFileOpenDialog).cast(),
         ) != S_OK
         {
             return None;
@@ -214,12 +144,12 @@ fn pick_folder(parent: &nwg::Window, title: &str, current_path: &str) -> Option<
             path_w.as_ptr(),
             std::ptr::null_mut(),
             &IShellItem::uuidof(),
-            std::mem::transmute(&mut shellitem),
+            (&mut shellitem as *mut *mut IShellItem).cast(),
         ) == S_OK
         {
             let _ = fd.SetFolder(&mut *shellitem);
             let _ = fd.SetDefaultFolder(&mut *shellitem);
-            (&mut *shellitem).Release();
+            (*shellitem).Release();
         }
 
         let parent_hwnd = match parent.handle {
@@ -232,9 +162,9 @@ fn pick_folder(parent: &nwg::Window, title: &str, current_path: &str) -> Option<
             let mut result_item: *mut IShellItem = std::ptr::null_mut();
             if fd.GetResult(&mut result_item) == S_OK {
                 let mut path_ptr: PWSTR = std::ptr::null_mut();
-                let hr = (&mut *result_item).GetDisplayName(SIGDN_FILESYSPATH, &mut path_ptr);
+                let hr = (*result_item).GetDisplayName(SIGDN_FILESYSPATH, &mut path_ptr);
                 let hr = if hr != S_OK {
-                    (&mut *result_item).GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING, &mut path_ptr)
+                    (*result_item).GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING, &mut path_ptr)
                 } else {
                     hr
                 };
@@ -245,7 +175,7 @@ fn pick_folder(parent: &nwg::Window, title: &str, current_path: &str) -> Option<
                     result = Some(String::from_utf16_lossy(slice));
                     CoTaskMemFree(path_ptr as *mut _);
                 }
-                (&mut *result_item).Release();
+                (*result_item).Release();
             }
         }
 
@@ -263,7 +193,7 @@ fn pick_file(parent: &nwg::Window, title: &str, current_path: &str) -> Option<St
             std::ptr::null_mut(),
             CLSCTX_INPROC_SERVER,
             &IFileOpenDialog::uuidof(),
-            std::mem::transmute(&mut dialog),
+            (&mut dialog as *mut *mut IFileOpenDialog).cast(),
         ) != S_OK
         {
             return None;
@@ -303,12 +233,12 @@ fn pick_file(parent: &nwg::Window, title: &str, current_path: &str) -> Option<St
             path_w.as_ptr(),
             std::ptr::null_mut(),
             &IShellItem::uuidof(),
-            std::mem::transmute(&mut shellitem),
+            (&mut shellitem as *mut *mut IShellItem).cast(),
         ) == S_OK
         {
             let _ = fd.SetFolder(&mut *shellitem);
             let _ = fd.SetDefaultFolder(&mut *shellitem);
-            (&mut *shellitem).Release();
+            (*shellitem).Release();
         }
 
         let parent_hwnd = match parent.handle {
@@ -321,9 +251,9 @@ fn pick_file(parent: &nwg::Window, title: &str, current_path: &str) -> Option<St
             let mut result_item: *mut IShellItem = std::ptr::null_mut();
             if fd.GetResult(&mut result_item) == S_OK {
                 let mut path_ptr: PWSTR = std::ptr::null_mut();
-                let hr = (&mut *result_item).GetDisplayName(SIGDN_FILESYSPATH, &mut path_ptr);
+                let hr = (*result_item).GetDisplayName(SIGDN_FILESYSPATH, &mut path_ptr);
                 let hr = if hr != S_OK {
-                    (&mut *result_item).GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING, &mut path_ptr)
+                    (*result_item).GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING, &mut path_ptr)
                 } else {
                     hr
                 };
@@ -334,7 +264,7 @@ fn pick_file(parent: &nwg::Window, title: &str, current_path: &str) -> Option<St
                     result = Some(String::from_utf16_lossy(slice));
                     CoTaskMemFree(path_ptr as *mut _);
                 }
-                (&mut *result_item).Release();
+                (*result_item).Release();
             }
         }
 
@@ -416,7 +346,7 @@ impl App {
             tpls[i] = row.input.text().trim().to_string();
         }
 
-        match save_saved_templates(&tpls) {
+        match save_templates(&tpls) {
             Ok(_) => {
                 if show_dialog {
                     show_message(
@@ -450,227 +380,31 @@ impl App {
             .trim_end_matches(['\\', '/'])
             .to_string();
         let overwrite = self.overwrite_cb.check_state() == nwg::CheckBoxState::Checked;
+        let recursive = self.recurse_cb.check_state() == nwg::CheckBoxState::Checked;
 
-        let src_path = Path::new(&src);
-        let dst_path = Path::new(&dst);
-
-        if src.is_empty() || !src_path.exists() {
-            show_message(
-                Some(&self.window.handle),
-                "Error",
-                "Source path does not exist.",
-                MB_ICONERROR,
-            );
-            return;
-        }
-
-        if dst.is_empty() || !dst_path.exists() {
-            show_message(
-                Some(&self.window.handle),
-                "Error",
-                "Destination directory does not exist.",
-                MB_ICONERROR,
-            );
-            return;
-        }
-
-        let is_directory = self.source_type_cb.selection() == Some(1);
-        let is_recursive = self.recurse_cb.check_state() == nwg::CheckBoxState::Checked;
-
-        let mut file_count = 0;
-        let mut dir_count = 0;
-        let mut skipped_count = 0;
-
-        if is_directory {
-            if is_recursive {
-                for entry in WalkDir::new(src_path).min_depth(1) {
-                    let entry = match entry {
-                        Ok(e) => e,
-                        Err(e) => {
-                            eprintln!("Walk error: {}", e);
-                            continue;
-                        }
-                    };
-
-                    let entry_path = entry.path();
-                    let relative = match entry_path.strip_prefix(src_path) {
-                        Ok(r) => r,
-                        Err(_) => continue,
-                    };
-                    let target = dst_path.join(relative);
-
-                    if entry.file_type().is_dir() {
-                        if !target.exists() {
-                            if std::fs::create_dir_all(&target).is_ok() {
-                                dir_count += 1;
-                            }
-                        }
-                    } else {
-                        // Ensure parent folder exists
-                        if let Some(parent) = target.parent() {
-                            if !parent.exists() {
-                                let _ = std::fs::create_dir_all(parent);
-                            }
-                        }
-
-                        if is_symlink_or_exists(&target) {
-                            if is_reparse_point(&target) {
-                                if overwrite {
-                                    let _ = std::fs::remove_file(&target);
-                                    if std::os::windows::fs::symlink_file(entry_path, &target)
-                                        .is_ok()
-                                    {
-                                        file_count += 1;
-                                    } else {
-                                        skipped_count += 1;
-                                    }
-                                } else {
-                                    skipped_count += 1;
-                                }
-                            } else {
-                                skipped_count += 1;
-                            }
-                        } else {
-                            if std::os::windows::fs::symlink_file(entry_path, &target).is_ok() {
-                                file_count += 1;
-                            } else {
-                                skipped_count += 1;
-                            }
-                        }
-                    }
-                }
-
-                show_message(
-                    Some(&self.window.handle),
-                    "Success",
-                    &format!(
-                        "Recursive symbolic links operation completed!\n\nDirectories created: {}\nFile symlinks created: {}\nSkipped: {}",
-                        dir_count, file_count, skipped_count
-                    ),
-                    MB_ICONINFORMATION,
-                );
-            } else {
-                // Top-level files only
-                if let Ok(entries) = std::fs::read_dir(src_path) {
-                    for entry in entries.flatten() {
-                        let path = entry.path();
-                        if path.is_file() {
-                            let file_name = entry.file_name();
-                            let target = dst_path.join(file_name);
-
-                            if is_symlink_or_exists(&target) {
-                                if is_reparse_point(&target) {
-                                    if overwrite {
-                                        let _ = std::fs::remove_file(&target);
-                                        if std::os::windows::fs::symlink_file(&path, &target)
-                                            .is_ok()
-                                        {
-                                            file_count += 1;
-                                        } else {
-                                            skipped_count += 1;
-                                        }
-                                    } else {
-                                        skipped_count += 1;
-                                    }
-                                } else {
-                                    skipped_count += 1;
-                                }
-                            } else {
-                                if std::os::windows::fs::symlink_file(&path, &target).is_ok() {
-                                    file_count += 1;
-                                } else {
-                                    skipped_count += 1;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                show_message(
-                    Some(&self.window.handle),
-                    "Success",
-                    &format!(
-                        "Top-level file symbolic links operation completed!\n\nFile symlinks created: {}\nSkipped: {}",
-                        file_count, skipped_count
-                    ),
-                    MB_ICONINFORMATION,
-                );
-            }
+        let mode = if self.source_type_cb.selection() == Some(1) {
+            LinkMode::Directory { recursive }
         } else {
-            // Single file
-            let file_name = match src_path.file_name() {
-                Some(f) => f,
-                None => {
-                    show_message(
-                        Some(&self.window.handle),
-                        "Error",
-                        "Invalid source file path.",
-                        MB_ICONERROR,
-                    );
-                    return;
-                }
-            };
-            let target = dst_path.join(file_name);
+            LinkMode::File
+        };
 
-            if is_symlink_or_exists(&target) {
-                if is_reparse_point(&target) {
-                    if overwrite {
-                        let _ = std::fs::remove_file(&target);
-                        match std::os::windows::fs::symlink_file(src_path, &target) {
-                            Ok(_) => {
-                                show_message(
-                                    Some(&self.window.handle),
-                                    "Success",
-                                    "Symbolic link replaced successfully!",
-                                    MB_ICONINFORMATION,
-                                );
-                            }
-                            Err(e) => {
-                                show_message(
-                                    Some(&self.window.handle),
-                                    "Operation Failed",
-                                    &format!("Error creating symbolic link:\n\n{}", e),
-                                    MB_ICONERROR,
-                                );
-                            }
-                        }
-                    } else {
-                        show_message(
-                            Some(&self.window.handle),
-                            "Skipped",
-                            "Symbolic link already exists and overwrite is disabled.",
-                            MB_ICONINFORMATION,
-                        );
-                    }
-                } else {
-                    show_message(
-                        Some(&self.window.handle),
-                        "Error",
-                        "A regular file already exists at destination.\nCannot overwrite regular files.",
-                        MB_ICONWARNING,
-                    );
-                }
-            } else {
-                match std::os::windows::fs::symlink_file(src_path, &target) {
-                    Ok(_) => {
-                        show_message(
-                            Some(&self.window.handle),
-                            "Success",
-                            "Symbolic link created successfully!",
-                            MB_ICONINFORMATION,
-                        );
-                    }
-                    Err(e) => {
-                        show_message(
-                            Some(&self.window.handle),
-                            "Operation Failed",
-                            &format!("Error creating symbolic link:\n\n{}", e),
-                            MB_ICONERROR,
-                        );
-                    }
-                }
-            }
-        }
+        let mut request = PlanRequest::new(Path::new(&src), Path::new(&dst), mode);
+        request.overwrite = overwrite;
+        // Matches the previous WalkDir behaviour (hidden entries were always visited);
+        // the UI toggle for this is Phase 2.
+        request.include_hidden = true;
+
+        let report = match plan_links(request) {
+            Ok(plan) => execute_plan(&plan).report(mode),
+            Err(err) => err.report(),
+        };
+
+        show_message(
+            Some(&self.window.handle),
+            &report.title,
+            &report.body,
+            icon_of(report.severity),
+        );
     }
 }
 
@@ -679,8 +413,8 @@ fn main() {
     if !is_elevated() {
         show_message(
             None,
-            "Admin Rights Required",
-            "This application must be run as Administrator to create symbolic links.\n\nPlease right-click and select 'Run as administrator'.",
+            ELEVATION_ERROR_TITLE,
+            ELEVATION_ERROR_TEXT,
             MB_ICONERROR,
         );
         return;
@@ -823,10 +557,31 @@ fn main() {
         .unwrap();
 
     // Group 3: Saved Path Templates (1 - 9)
-    let saved_templates = load_saved_templates();
+    let saved_templates = match load_templates() {
+        Ok(loaded) => {
+            if let Some(warning) = &loaded.warning {
+                show_message(
+                    Some(&window.handle),
+                    "Templates Notice",
+                    warning,
+                    MB_ICONWARNING,
+                );
+            }
+            loaded.templates
+        }
+        Err(err) => {
+            show_message(
+                Some(&window.handle),
+                "Templates Notice",
+                &format!("Could not load saved templates: {}", err),
+                MB_ICONWARNING,
+            );
+            empty_templates()
+        }
+    };
     let mut template_rows = Vec::with_capacity(9);
 
-    for i in 0..9 {
+    for (i, template_path) in saved_templates.iter().enumerate() {
         let y = 235 + (i as i32 * 30);
 
         let mut lbl = Default::default();
@@ -841,7 +596,7 @@ fn main() {
 
         let mut txt = Default::default();
         nwg::TextInput::builder()
-            .text(&saved_templates[i])
+            .text(template_path)
             .size((310, 25))
             .position((62, y))
             .parent(&window)
@@ -1010,10 +765,10 @@ fn main() {
             }
 
             // Text input updates
-            if evt == nwg::Event::OnTextInput {
-                if handle == app.source_input.handle || handle == app.dest_input.handle {
-                    app.update_preview();
-                }
+            if evt == nwg::Event::OnTextInput
+                && (handle == app.source_input.handle || handle == app.dest_input.handle)
+            {
+                app.update_preview();
             }
 
             // ComboBox selection change

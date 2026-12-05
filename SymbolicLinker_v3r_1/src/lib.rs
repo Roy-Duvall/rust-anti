@@ -14,6 +14,7 @@ pub mod error;
 pub mod executor;
 pub mod linker;
 pub mod reparse;
+pub mod report;
 
 #[cfg(test)]
 mod test_support;

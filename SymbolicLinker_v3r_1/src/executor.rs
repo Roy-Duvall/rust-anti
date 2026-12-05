@@ -11,6 +11,7 @@
 
 use crate::linker::{LinkPlan, PlanEntry, PlanOutcome, PlannedAction, SkipReason};
 use crate::reparse::{classify, ItemKind};
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Default, Clone)]
@@ -133,9 +134,19 @@ pub fn execute_plan(plan: &LinkPlan) -> LinkSummary {
 
 fn execute_entry(entry: &PlanEntry, action: PlannedAction, summary: &mut LinkSummary) {
     let destination = &entry.destination;
+    let fs_destination = match extended_path(destination) {
+        Ok(path) => path,
+        Err(err) => {
+            summary.record_failure(
+                destination,
+                format!("Could not resolve the destination path: {err}"),
+            );
+            return;
+        }
+    };
 
     // The plan may be stale. Re-check before mutating anything.
-    let current = match classify(destination) {
+    let current = match classify(fs_destination.as_ref()) {
         Ok(kind) => kind,
         Err(err) => {
             summary.record_failure(destination, format!("Could not inspect destination: {err}"));
@@ -145,7 +156,7 @@ fn execute_entry(entry: &PlanEntry, action: PlannedAction, summary: &mut LinkSum
 
     match action {
         PlannedAction::CreateDirectory => match current {
-            ItemKind::Vacant => match std::fs::create_dir_all(destination) {
+            ItemKind::Vacant => match std::fs::create_dir_all(fs_destination.as_ref()) {
                 Ok(()) => summary.created_directories += 1,
                 Err(err) => summary
                     .record_failure(destination, format!("Could not create directory: {err}")),
@@ -168,7 +179,7 @@ fn execute_entry(entry: &PlanEntry, action: PlannedAction, summary: &mut LinkSum
         PlannedAction::ReplaceFileLink => match current {
             ItemKind::Vacant => create_link(&entry.source, destination, summary, false),
             ItemKind::Symlink => {
-                if let Err(err) = remove_link(destination) {
+                if let Err(err) = remove_link(fs_destination.as_ref()) {
                     // Do not attempt the link anyway: v3r_1's `let _ = remove_file(..)`
                     // hid this and then mislabelled the follow-up failure as a skip.
                     summary.record_failure(
@@ -212,6 +223,70 @@ fn remove_link(path: &Path) -> std::io::Result<()> {
     }
 }
 
+/// The extended-length form of `path`, when Windows needs it.
+///
+/// Win32 rejects paths of `MAX_PATH` (260) characters or more unless they are
+/// extended-length paths (`\\?\...`), and `CreateSymbolicLinkW` checks the *target* as
+/// well as the link. That is why a short destination can still fail with
+/// `ERROR_INVALID_PARAMETER` (os error 87): the source it points at is too long.
+///
+/// Declaring `longPathAware` in the manifest would only help on machines that also enable
+/// `LongPathsEnabled`, so the path is converted instead -- that works everywhere.
+#[cfg(windows)]
+fn extended_path(path: &Path) -> std::io::Result<Cow<'_, Path>> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    const MAX_PATH: usize = 260;
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.len() < MAX_PATH || is_device_path(&wide) {
+        return Ok(Cow::Borrowed(path));
+    }
+
+    // Extended-length paths must be absolute and are not normalised by Win32, so resolve
+    // `.`/`..` (and the current directory for a relative path) first.
+    let absolute = std::path::absolute(path)?;
+    let absolute_wide: Vec<u16> = absolute.as_os_str().encode_wide().collect();
+
+    let mut prefixed: Vec<u16> = Vec::with_capacity(absolute_wide.len() + 8);
+    prefixed.extend_from_slice(&[
+        u16::from(b'\\'),
+        u16::from(b'\\'),
+        u16::from(b'?'),
+        u16::from(b'\\'),
+    ]);
+    if absolute_wide.starts_with(&[u16::from(b'\\'), u16::from(b'\\')]) {
+        // `\\server\share` becomes `\\?\UNC\server\share`.
+        prefixed.extend_from_slice(&[
+            u16::from(b'U'),
+            u16::from(b'N'),
+            u16::from(b'C'),
+            u16::from(b'\\'),
+        ]);
+        prefixed.extend_from_slice(&absolute_wide[2..]);
+    } else {
+        prefixed.extend_from_slice(&absolute_wide);
+    }
+
+    Ok(Cow::Owned(PathBuf::from(OsString::from_wide(&prefixed))))
+}
+
+/// Whether `wide` already is a `\\?\` or `\\.\` device path.
+#[cfg(windows)]
+fn is_device_path(wide: &[u16]) -> bool {
+    wide.len() >= 4
+        && wide[0] == u16::from(b'\\')
+        && wide[1] == u16::from(b'\\')
+        && (wide[2] == u16::from(b'?') || wide[2] == u16::from(b'.'))
+        && wide[3] == u16::from(b'\\')
+}
+
+#[cfg(not(windows))]
+fn extended_path(path: &Path) -> std::io::Result<Cow<'_, Path>> {
+    Ok(Cow::Borrowed(path))
+}
+
 fn create_link(source: &Path, destination: &Path, summary: &mut LinkSummary, replacing: bool) {
     match symlink_file(source, destination) {
         Ok(()) => {
@@ -234,7 +309,9 @@ fn create_link(source: &Path, destination: &Path, summary: &mut LinkSummary, rep
 
 #[cfg(windows)]
 fn symlink_file(source: &Path, destination: &Path) -> std::io::Result<()> {
-    std::os::windows::fs::symlink_file(source, destination)
+    let source = extended_path(source)?;
+    let destination = extended_path(destination)?;
+    std::os::windows::fs::symlink_file(source.as_ref(), destination.as_ref())
 }
 
 #[cfg(not(windows))]
@@ -500,5 +577,155 @@ mod tests {
         remove_link(&link).expect("a directory symlink must be removable");
         assert!(!link.exists());
         assert!(target.is_dir(), "the link target must survive");
+    }
+
+    #[cfg(windows)]
+    fn create_long_directory(path: &Path) {
+        std::fs::create_dir_all(extended_path(path).unwrap().as_ref())
+            .expect("could not create a long directory");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn extended_path_leaves_short_and_device_paths_alone() {
+        let short = Path::new(r"C:\short\file.txt");
+        assert!(matches!(extended_path(short).unwrap(), Cow::Borrowed(_)));
+
+        let device = PathBuf::from(format!(r"\\?\C:\{}", "v".repeat(250)));
+        assert_eq!(extended_path(&device).unwrap().as_ref(), device.as_path());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn extended_path_prefixes_long_local_paths() {
+        let long = PathBuf::from(format!(r"C:\{}\file.txt", "a".repeat(250)));
+        let converted = extended_path(&long).unwrap();
+        let text = converted.as_ref().as_os_str().to_string_lossy();
+        assert!(text.starts_with(r"\\?\C:\"), "{text}");
+        assert!(text.ends_with(r"\file.txt"), "{text}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn extended_path_prefixes_long_unc_paths_with_unc() {
+        let long = PathBuf::from(format!(r"\\server\share\{}\file.txt", "b".repeat(250)));
+        let converted = extended_path(&long).unwrap();
+        let text = converted.as_ref().as_os_str().to_string_lossy();
+        assert!(text.starts_with(r"\\?\UNC\server\share\"), "{text}");
+    }
+
+    /// `std::os::windows::fs::symlink_file` converts the *link* with `maybe_verbatim` but
+    /// passes the *target* straight through, so a target over `MAX_PATH` is rejected with
+    /// `ERROR_INVALID_PARAMETER` (87) once the process holds the symlink privilege.
+    ///
+    /// An unelevated run fails with 1314 before Win32 inspects the path, so this test only
+    /// has teeth in elevated CI; the path conversion is covered by the tests above.
+    #[cfg(windows)]
+    #[test]
+    fn long_targets_are_not_rejected_as_invalid_parameters() {
+        let dir = tempdir();
+        let long_dir = dir.path().join("source").join("s".repeat(250));
+        let source = long_dir.join("payload.srt");
+        create_long_directory(&long_dir);
+        std::fs::write(extended_path(&source).unwrap().as_ref(), "payload").unwrap();
+        let destination = dir.path().join("short-name.srt");
+
+        match symlink_file(&source, &destination) {
+            Ok(()) => {}
+            Err(err) => assert_ne!(
+                err.raw_os_error(),
+                Some(87),
+                "Win32 must receive an extended-length target, got: {err}"
+            ),
+        }
+
+        let _ = std::fs::remove_dir_all(extended_path(&long_dir).unwrap().as_ref());
+    }
+
+    /// The real-world failure: a 258-character destination and a 264-character source.
+    /// `CreateSymbolicLinkW` validates the target too, so it returned
+    /// `ERROR_INVALID_PARAMETER` (os error 87) even though the link path was legal.
+    #[cfg(windows)]
+    #[test]
+    fn execute_plan_creates_a_link_when_the_source_exceeds_max_path() {
+        use std::os::windows::ffi::OsStrExt;
+
+        if !symlinks_available() {
+            return;
+        }
+        let dir = tempdir();
+        let long_dir = dir.path().join("source").join("s".repeat(240));
+        let source = long_dir.join("payload.txt");
+        assert!(
+            source.as_os_str().encode_wide().count() >= 260,
+            "the fixture must actually exceed MAX_PATH"
+        );
+        create_long_directory(&long_dir);
+        std::fs::write(extended_path(&source).unwrap().as_ref(), "payload").unwrap();
+
+        let destination = dir.path().join("dest");
+        std::fs::create_dir(&destination).unwrap();
+        let plan = LinkPlan {
+            mode: LinkMode::File,
+            entries: vec![PlanEntry {
+                source: source.clone(),
+                destination: destination.join("payload.txt"),
+                outcome: PlanOutcome::Create(PlannedAction::CreateFileLink),
+            }],
+            walk_errors: Vec::new(),
+        };
+
+        let summary = execute_plan(&plan);
+        assert!(!summary.had_failures(), "{:?}", summary.failures);
+        assert_eq!(summary.created_file_links, 1);
+        assert_eq!(
+            std::fs::read_to_string(destination.join("payload.txt")).unwrap(),
+            "payload"
+        );
+
+        let _ = std::fs::remove_dir_all(extended_path(&long_dir).unwrap().as_ref());
+    }
+
+    /// A destination that is itself over `MAX_PATH` must survive `classify`, directory
+    /// creation, and link creation -- not just the final API call.
+    #[cfg(windows)]
+    #[test]
+    fn execute_plan_creates_a_link_inside_a_destination_exceeding_max_path() {
+        use std::os::windows::ffi::OsStrExt;
+
+        if !symlinks_available() {
+            return;
+        }
+        let dir = tempdir();
+        let source = dir.path().join("payload.txt");
+        std::fs::write(&source, "payload").unwrap();
+
+        let long_destination_dir = dir.path().join("dest").join("d".repeat(240));
+        let destination = long_destination_dir.join("payload.txt");
+        assert!(
+            destination.as_os_str().encode_wide().count() >= 260,
+            "the fixture must actually exceed MAX_PATH"
+        );
+        create_long_directory(&long_destination_dir);
+
+        let plan = LinkPlan {
+            mode: LinkMode::File,
+            entries: vec![PlanEntry {
+                source: source.clone(),
+                destination: destination.clone(),
+                outcome: PlanOutcome::Create(PlannedAction::CreateFileLink),
+            }],
+            walk_errors: Vec::new(),
+        };
+
+        let summary = execute_plan(&plan);
+        assert!(!summary.had_failures(), "{:?}", summary.failures);
+        assert_eq!(summary.created_file_links, 1);
+        assert_eq!(
+            std::fs::read_to_string(extended_path(&destination).unwrap().as_ref()).unwrap(),
+            "payload"
+        );
+
+        let _ = std::fs::remove_dir_all(extended_path(&long_destination_dir).unwrap().as_ref());
     }
 }

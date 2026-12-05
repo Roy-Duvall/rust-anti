@@ -3,79 +3,101 @@
 ## Project Information
 
 - Project name: Symbolic Link Maker
-- Summary date: October 30, 2026
-- Document status: Initial draft
-- Implementation status: Not established in the available project context
+- Summary date: December 5, 2026
+- Document status: Current
+- Implementation status: Working native Rust app (v3.2), shipped from `SymbolicLinker_v3r_1/`
 
 ## Overview
 
-Symbolic Link Maker is a project focused on creating symbolic links. The available project description is “Symbolic Link maker.” No source code, implementation details, or confirmed requirements were provided for this summary.
+Symbolic Link Maker is a Windows utility for creating symbolic links from an existing
+file or directory to a chosen destination. It supports single-file, top-level, and
+recursive directory modes, validates both paths before touching the file system, never
+replaces non-link data, and reports partial failures honestly.
 
-The sections below describe a proposed scope, not verified existing functionality.
+The maintained implementation is a native Win32 GUI written in Rust
+(`SymbolicLinker_v3r_1/`), built on a tested `symlinker_core` library. It replaces the
+PowerShell v2.8 script (`scripts/SymbolicLinker_V2_8.ps1`) while preserving that
+script's message wording where outcomes map, and keeps its `templates.json` format.
 
-## Proposed Purpose
+## Core Workflow
 
-Provide a straightforward, repeatable way to specify an existing target and create a symbolic link at a chosen location, with clear validation and feedback.
+1. Pick a source type (single file, or a directory in top-level / recursive mode).
+2. Enter or browse to the source path, the destination directory, and the destination name.
+3. The live preview lists every link that will be created.
+4. Click **Create Links**. The app validates, then creates directories and links.
+5. The result dialog reports created / skipped / failed counts, groups skip reasons,
+   and shows a success, warning (partial), or error icon.
 
-## Proposed Core Workflow
+## Implemented Requirements
 
-1. Select or enter the target file or directory.
-2. Select or enter the location and name for the new link.
-3. Review the target and link paths before proceeding.
-4. Validate the request and report any conflicts.
-5. Create the link after explicit user action.
-6. Report success or provide an actionable error message.
+- Distinguishes source (target) path from link path throughout the UI.
+- Supports file and directory targets, and files *and* directories as link sources.
+- Handles paths with spaces, unicode, and 260+ characters (extended-length `\\?\` form).
+- Detects existing items at the link location via reparse-point classification.
+- Never overwrites, replaces, or deletes regular files, directories, junctions, mount
+  points, or cloud placeholders; with overwrite enabled, only **symbolic links** are
+  re-pointed.
+- Leaves source contents unchanged.
+- Never reports failure as success: any failure produces a warning or error icon.
+- Explains permission, network-share, file-system, and long-path failures in plain
+  language rather than exposing raw Win32 codes alone.
 
-## Proposed Requirements
+## Architecture
 
-- Clearly distinguish the target path from the link path.
-- Support file and directory targets if included in the final scope.
-- Handle paths containing spaces and special characters.
-- Identify existing items at the requested link location.
-- Never overwrite, replace, or delete existing items without explicit approval.
-- Leave target contents unchanged.
-- Explain failed operations without claiming success.
-- Document any operating-system-specific permissions or restrictions.
-
-## Decisions Still Needed
-
-| Area | Open decision |
+| Component | Responsibility |
 | --- | --- |
-| Supported platforms | Windows, Linux, or both |
-| Interface | Command-line tool, desktop application, script, or another interface |
-| Implementation | Programming language, framework, and packaging |
-| Link types | Symbolic links only, or additional link types |
-| Path handling | Absolute paths, relative paths, or both |
-| Missing targets | Reject them or allow intentionally unresolved links |
-| Batch operations | Single-link creation only or multiple links per operation |
-| Distribution | Standalone executable, installable package, or source distribution |
+| `symlinker_core::linker` | Validates inputs and builds a `LinkPlan` |
+| `symlinker_core::executor` | Executes the plan, classifies existing items, converts long paths |
+| `symlinker_core::reparse` | Safe junction / symlink / placeholder detection |
+| `symlinker_core::config` | `templates.json` load/save, six-template limit |
+| `symlinker_core::report` | Presentation: severity, icons, titles, actionable hints |
+| `symlinker_core::elevation` | Administrator check |
+| `src/main.rs` | Native GUI wiring only; `test = false` because of the UAC manifest |
 
-## Proposed Deliverables
+All logic lives in the library so it can be tested without elevation. The GUI binary
+embeds a `requireAdministrator` manifest and an icon; it re-checks elevation at startup.
 
-- A working link-creation utility.
-- A README with setup and usage instructions.
-- Examples showing target and link path selection.
-- Validation and error-handling tests.
-- Safety guidance covering existing paths and link removal.
+## Test Status
 
-## Proposed Acceptance Criteria
+- `cargo test` — 69 tests passing.
+- `cargo clippy --all-targets -- -D warnings` — clean.
+- `cargo fmt --check` — clean.
+- Symlink-creating tests self-skip when the test process lacks the symlink privilege;
+  junction and path-conversion tests always run.
 
-- Valid requests create a link at the requested location.
-- The resulting link resolves to the intended target when that target exists.
-- Paths with spaces are processed correctly.
-- Conflicting paths produce a clear message without modifying existing data.
-- Failed operations do not produce misleading success messages.
-- Creating a link does not alter the target's contents.
+## Platform and Requirements
 
-## Current Knowledge and Limitations
+- Windows 10/11 x64.
+- Administrator rights (UAC prompt) or Windows Developer Mode.
+- The **destination** volume must support reparse points: NTFS or ReFS. exFAT and FAT32
+  cannot hold symbolic links; the source volume may be exFAT/FAT32.
+- A remote SMB/UNC destination also needs administrator rights on the host machine.
 
-Confirmed information is limited to the project name and its short description. Supported platforms, repository location, development progress, architecture, dependencies, and completed features remain unconfirmed.
+## Known Limitations
 
-## Suggested Next Steps
+- **Six saved templates.** v2.8 stored nine; a legacy nine-entry `templates.json` is
+  truncated to the first six on load. Fewer than six entries falls back to empty with a
+  warning.
+- **Hidden files are always included.** A UI toggle is deferred.
+- **No drag-and-drop.** Paths are typed or chosen with the native pickers.
+- **No automatic cleanup.** Removing a whole mirrored tree is left to the user.
+- **Long paths rely on `\\?\` conversion**, because the manifest does not declare
+  `longPathAware`. Ordinary-length paths are unaffected.
 
-1. Confirm the intended operating systems and interface.
-2. Identify any existing code or prior design notes.
-3. Finalize the initial feature set and safety behavior.
-4. Implement or review the basic link-creation workflow.
-5. Test representative paths, conflicts, and permission failures.
-6. Update this summary to reflect verified implementation details.
+## Verification Notes
+
+- Long source targets over `MAX_PATH` previously failed with `os error 87`; they now
+  succeed because both arguments of `CreateSymbolicLinkW` are converted to extended form.
+- A network destination that refuses link creation (`os error 1314`) gets a hint about
+  administrator rights on the share host.
+- A local destination that cannot hold reparse points (`os error 1`) gets a hint to use
+  NTFS or ReFS.
+
+## Open Decisions
+
+| Area | Status |
+| --- | --- |
+| Hidden-file toggle | Deferred |
+| Drag-and-drop input | Deferred |
+| Template count | Decided: six |
+| Cross-platform support | Out of scope; Windows-only |

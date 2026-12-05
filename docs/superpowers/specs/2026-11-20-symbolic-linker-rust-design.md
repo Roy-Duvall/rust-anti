@@ -9,7 +9,7 @@ Replace `scripts/SymbolicLinker_V2_8.ps1` with a native Windows Rust application
 ## Goals
 
 - Provide a native GUI for selecting one source file or source directory and a destination directory.
-- Preserve the nine editable path templates and `%APPDATA%\SymbolicLinkCreator\templates.json` persistence.
+- Preserve the six editable path templates and `%APPDATA%\SymbolicLinkCreator\templates.json` persistence.
 - Support top-level file linking, recursive file and directory linking, overwrite of existing symbolic links, and skipping of regular files or existing links when overwrite is disabled.
 - Keep source contents unchanged and never replace a regular file or directory at the destination.
 - Return explicit success, skipped, and failure counts/results.
@@ -36,7 +36,7 @@ The app must not claim success for partial or failed operations, overwrite a reg
 - Native dialogs: `rfd`.
 - JSON: `serde` and `serde_json`.
 - Symlinks: Rust `std::os::windows::fs::symlink_file` / `symlink_dir`, with destination reparse-point checks through the Windows filesystem APIs.
-- App state location: `%APPDATA%\SymbolicLinkCreator\templates.json`, with UTF-8 JSON and exactly nine template entries.
+- App state location: `%APPDATA%\SymbolicLinkCreator\templates.json`, with UTF-8 JSON and six template entries. Legacy nine-entry files written by v2.8 are read by keeping the first six entries.
 - Startup behavior: the app may create symbolic links only when Windows elevation or Developer Mode permits it. It must report permission failure without claiming success.
 - Existing destination parent/recursive directories must be handled within the destination tree; the app must not traverse symlinks unexpectedly.
 - Source and destination trees must not overlap. In particular, reject a destination inside the source tree and reject source/destination mappings that can mutate the source contents.
@@ -52,7 +52,7 @@ The app must not claim success for partial or failed operations, overwrite a reg
 Create a Cargo package with one clear GUI entry point and a platform-independent core module:
 
 - `src/main.rs`: application entry point, startup privilege check, egui app state, controls, previews, dialogs, and user feedback.
-- `src/config.rs`: load/save exactly nine templates at `%APPDATA%\SymbolicLinkCreator\templates.json`; malformed JSON falls back to nine empty templates and reports a load error.
+- `src/config.rs`: load/save six templates at `%APPDATA%\SymbolicLinkCreator\templates.json`; malformed JSON falls back to six empty templates and reports a load error. Legacy nine-entry files are truncated to the first six.
 - `src/linker.rs`: validation and operation planning/execution for file and directory sources.
 - `src/tests` (inline unit tests or `tests/` integration tests): filesystem and planning tests.
 
@@ -63,8 +63,8 @@ The GUI owns UI state and calls a linker API rather than embedding filesystem mu
 The implementation will expose these Rust interfaces:
 
 - `pub fn templates_path() -> Result<PathBuf, AppError>`
-- `pub fn load_templates() -> Result<[String; 9], AppError>`
-- `pub fn save_templates(templates: &[String; 9]) -> Result<(), AppError>`
+- `pub fn load_templates() -> Result<[String; 6], AppError>`
+- `pub fn save_templates(templates: &[String; 6]) -> Result<(), AppError>`
 - `pub fn plan_links(source: &Path, destination: &Path, mode: LinkMode, overwrite: bool) -> Result<LinkPlan, AppError>`
 - `pub fn execute_plan(plan: &LinkPlan) -> LinkSummary`
 - `pub fn validate_source(source: &Path, mode: LinkMode) -> Result<(), AppError>`
@@ -79,7 +79,7 @@ Plan entries must include `Create`, `Skip`, and `Conflict` states where a planne
 - Default source mode: Directory.
 - Source controls: file/directory dropdown, editable path, browse button.
 - Destination controls: editable directory path and browse button.
-- Nine template rows: editable path, folder browse, copy source/destination, and send to source/destination.
+- Six template rows: editable path, folder browse, copy source/destination, and send to source/destination.
 - Options: recurse checkbox enabled for directory mode, overwrite checkbox disabled for file/destination conflicts as a safety rule.
 - Preview: explains the current mode and source/destination mapping; updates on source, destination, mode, or recurse changes.
 - Create: plans and validates first, then executes and shows a summary.

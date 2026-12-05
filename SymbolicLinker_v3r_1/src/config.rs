@@ -1,8 +1,8 @@
-//! Persistence for the nine saved path templates.
+//! Persistence for the six saved path templates.
 //!
 //! The on-disk format is `%APPDATA%\SymbolicLinkCreator\templates.json`: a JSON array of
-//! exactly nine strings. This is the same file `SymbolicLinker_V2_8.ps1` writes, so the
-//! PowerShell and Rust versions stay interchangeable.
+//! six strings. Legacy files written by `SymbolicLinker_V2_8.ps1` (which used nine) are
+//! still read by keeping the first six entries, so upgrading does not lose saved paths.
 //!
 //! Every function that touches the filesystem takes an explicit path. The `%APPDATA%`
 //! lookup happens in exactly one place ([`templates_path`]), which is what lets the tests
@@ -12,7 +12,7 @@
 use crate::error::AppError;
 use std::path::{Path, PathBuf};
 
-pub const TEMPLATE_COUNT: usize = 9;
+pub const TEMPLATE_COUNT: usize = 6;
 
 const CONFIG_DIR_NAME: &str = "SymbolicLinkCreator";
 const CONFIG_FILE_NAME: &str = "templates.json";
@@ -60,11 +60,12 @@ pub fn templates_path() -> Result<PathBuf, AppError> {
     Ok(templates_path_in(Path::new(&appdata)))
 }
 
-/// Reads templates from `path`, falling back to nine empty entries with a warning.
+/// Reads templates from `path`, falling back to six empty entries with a warning.
 ///
 /// A missing file is normal (first run) and produces no warning. Anything else that is
-/// unreadable or not a nine-element JSON string array produces a warning so the caller can
-/// surface it before the user overwrites their saved paths.
+/// unreadable or not a JSON string array of at least six entries produces a warning so the
+/// caller can surface it before the user overwrites their saved paths. Extra entries —
+/// including the nine that v2.8 wrote — are ignored, which keeps existing files usable.
 pub fn load_templates_from(path: &Path) -> LoadedTemplates {
     let content = match std::fs::read_to_string(path) {
         Ok(content) => content,
@@ -89,17 +90,19 @@ pub fn load_templates_from(path: &Path) -> LoadedTemplates {
         }
     };
 
-    match <Templates>::try_from(parsed) {
-        Ok(templates) => LoadedTemplates {
-            templates,
-            warning: None,
-        },
-        Err(parsed) => LoadedTemplates::fallback(format!(
-            "{} holds {} saved paths but exactly {} are expected. Starting with empty templates.",
+    if parsed.len() < TEMPLATE_COUNT {
+        return LoadedTemplates::fallback(format!(
+            "{} holds {} saved paths but at least {} are expected. Starting with empty templates.",
             path.display(),
             parsed.len(),
             TEMPLATE_COUNT
-        )),
+        ));
+    }
+
+    let templates: Templates = std::array::from_fn(|i| parsed[i].clone());
+    LoadedTemplates {
+        templates,
+        warning: None,
     }
 }
 
@@ -175,7 +178,22 @@ mod tests {
     }
 
     #[test]
-    fn load_templates_accepts_exactly_nine_entries() {
+    fn load_templates_accepts_exactly_six_entries() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("templates.json");
+        std::fs::write(&path, r#"["a","b","c","d","e","f"]"#).unwrap();
+
+        let loaded = load_templates_from(&path);
+        assert_eq!(
+            loaded.templates,
+            templates_of(&["a", "b", "c", "d", "e", "f"])
+        );
+        assert!(loaded.warning.is_none());
+    }
+
+    /// v2.8 wrote nine entries; upgrading must not wipe the paths the user already saved.
+    #[test]
+    fn load_templates_truncates_a_legacy_nine_entry_file() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("templates.json");
         std::fs::write(&path, r#"["a","b","c","d","e","f","g","h","i"]"#).unwrap();
@@ -183,9 +201,12 @@ mod tests {
         let loaded = load_templates_from(&path);
         assert_eq!(
             loaded.templates,
-            templates_of(&["a", "b", "c", "d", "e", "f", "g", "h", "i"])
+            templates_of(&["a", "b", "c", "d", "e", "f"])
         );
-        assert!(loaded.warning.is_none());
+        assert!(
+            loaded.warning.is_none(),
+            "a legacy file is migrated silently, not reported as broken"
+        );
     }
 
     #[test]
@@ -215,12 +236,10 @@ mod tests {
     }
 
     #[test]
-    fn save_templates_writes_nine_utf8_entries() {
+    fn save_templates_writes_six_utf8_entries() {
         let dir = tempdir().unwrap();
         let path = templates_path_in(dir.path());
-        let templates = templates_of(&[
-            "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
-        ]);
+        let templates = templates_of(&["one", "two", "three", "four", "five", "six"]);
 
         save_templates_to(&path, &templates).unwrap();
 
@@ -249,9 +268,9 @@ mod tests {
     }
 
     #[test]
-    fn templates_round_trip_through_the_powershell_format() {
-        // SymbolicLinker_V2_8.ps1 writes `$array | ConvertTo-Json`, i.e. a bare JSON array
-        // of strings with Windows paths. Both versions must read each other's file.
+    fn legacy_powershell_file_is_migrated_to_six_entries() {
+        // v2.8 wrote `$array | ConvertTo-Json`, i.e. a bare JSON array of nine strings
+        // with Windows paths. Loading keeps the first six; the next save writes six.
         let dir = tempdir().unwrap();
         let path = templates_path_in(dir.path());
         let powershell_output = "[\n  \"D:\\\\media\\\\photos\",\n  \"\",\n  \"\\\\\\\\nas\\\\share\",\n  \"\",\n  \"\",\n  \"\",\n  \"\",\n  \"\",\n  \"\"\n]";
@@ -262,8 +281,17 @@ mod tests {
         assert!(loaded.warning.is_none());
         assert_eq!(loaded.templates[0], r"D:\media\photos");
         assert_eq!(loaded.templates[2], r"\\nas\share");
+        assert_eq!(loaded.templates.len(), TEMPLATE_COUNT);
 
         save_templates_to(&path, &loaded.templates).unwrap();
         assert_eq!(load_templates_from(&path).templates, loaded.templates);
+
+        let saved: Vec<String> =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            saved.len(),
+            TEMPLATE_COUNT,
+            "the migrated file must be written with six entries"
+        );
     }
 }

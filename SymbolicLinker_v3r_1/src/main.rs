@@ -4,7 +4,9 @@ use native_windows_gui as nwg;
 use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
-use symlinker_core::config::{empty_templates, load_templates, save_templates};
+use symlinker_core::config::{
+    empty_templates, load_templates, save_templates, Templates, TEMPLATE_COUNT,
+};
 use symlinker_core::elevation::{is_elevated, ELEVATION_ERROR_TEXT, ELEVATION_ERROR_TITLE};
 use symlinker_core::linker::plan_links;
 use symlinker_core::report::Severity;
@@ -341,7 +343,7 @@ impl App {
     }
 
     fn save_all_templates(&self, show_dialog: bool) {
-        let mut tpls: [String; 9] = Default::default();
+        let mut tpls: Templates = Default::default();
         for (i, row) in self.template_rows.iter().enumerate() {
             tpls[i] = row.input.text().trim().to_string();
         }
@@ -352,7 +354,7 @@ impl App {
                     show_message(
                         Some(&self.window.handle),
                         "Templates Saved",
-                        "All 9 template paths saved successfully!",
+                        &format!("All {} template paths saved successfully!", TEMPLATE_COUNT),
                         MB_ICONINFORMATION,
                     );
                 }
@@ -445,14 +447,14 @@ fn main() {
         let screen_w = GetSystemMetrics(SM_CXSCREEN);
         let screen_h = GetSystemMetrics(SM_CYSCREEN);
         let win_w = 750;
-        let win_h = 830;
+        let win_h = 740;
         ((screen_w - win_w) / 2, (screen_h - win_h) / 2)
     };
 
     // Main window
     let mut window = Default::default();
     nwg::Window::builder()
-        .size((750, 830))
+        .size((750, 740))
         .position((pos_x, pos_y))
         .title("Symbolic Link Creator v3r.1 - with Editable Templates")
         .flags(
@@ -482,15 +484,15 @@ fn main() {
     );
     create_group_box(
         &window,
-        "Saved Path Templates (1 - 9)",
+        "Saved Path Templates (1 - 6)",
         20,
         210,
         700,
-        335,
+        245,
         Some(&bold_font),
     );
-    create_group_box(&window, "Options", 20, 555, 700, 105, Some(&bold_font));
-    create_group_box(&window, "Preview", 20, 670, 700, 80, Some(&bold_font));
+    create_group_box(&window, "Options", 20, 465, 700, 105, Some(&bold_font));
+    create_group_box(&window, "Preview", 20, 580, 700, 80, Some(&bold_font));
 
     // Group 1: Source Selection Controls
     let mut source_type_label = Default::default();
@@ -556,7 +558,7 @@ fn main() {
         .build(&mut dest_browse_btn)
         .unwrap();
 
-    // Group 3: Saved Path Templates (1 - 9)
+    // Group 3: Saved Path Templates (1 - 6)
     let saved_templates = match load_templates() {
         Ok(loaded) => {
             if let Some(warning) = &loaded.warning {
@@ -579,7 +581,7 @@ fn main() {
             empty_templates()
         }
     };
-    let mut template_rows = Vec::with_capacity(9);
+    let mut template_rows = Vec::with_capacity(TEMPLATE_COUNT);
 
     for (i, template_path) in saved_templates.iter().enumerate() {
         let y = 235 + (i as i32 * 30);
@@ -664,7 +666,7 @@ fn main() {
         .text("Save All Templates")
         .font(Some(&bold_font))
         .size((160, 28))
-        .position((545, 508))
+        .position((545, 418))
         .parent(&window)
         .build(&mut save_templates_btn)
         .unwrap();
@@ -674,7 +676,7 @@ fn main() {
     nwg::CheckBox::builder()
         .text("Recurse: Include all subdirectories and their files")
         .size((650, 22))
-        .position((35, 577))
+        .position((35, 487))
         .parent(&window)
         .build(&mut recurse_cb)
         .unwrap();
@@ -683,7 +685,7 @@ fn main() {
     nwg::CheckBox::builder()
         .text("Overwrite existing symbolic links (if unchecked, existing links will be skipped)")
         .size((650, 22))
-        .position((35, 602))
+        .position((35, 512))
         .parent(&window)
         .build(&mut overwrite_cb)
         .unwrap();
@@ -692,7 +694,7 @@ fn main() {
     nwg::Label::builder()
         .text("Recurse OFF: Links top-level files | Recurse ON: Links all nested files | Overwrite: Replaces existing symlinks")
         .size((660, 20))
-        .position((35, 630))
+        .position((35, 540))
         .parent(&window)
         .build(&mut help_label)
         .unwrap();
@@ -708,7 +710,7 @@ fn main() {
                 | nwg::TextBoxFlags::VSCROLL,
         )
         .size((670, 50))
-        .position((35, 692))
+        .position((35, 602))
         .parent(&window)
         .build(&mut preview_box)
         .unwrap();
@@ -719,7 +721,7 @@ fn main() {
         .text("Create Symbolic Link(s)")
         .font(Some(&bold_font))
         .size((220, 36))
-        .position((20, 765))
+        .position((20, 675))
         .parent(&window)
         .build(&mut create_btn)
         .unwrap();
@@ -728,7 +730,7 @@ fn main() {
     nwg::Button::builder()
         .text("Close")
         .size((220, 36))
-        .position((500, 765))
+        .position((500, 675))
         .parent(&window)
         .build(&mut close_btn)
         .unwrap();

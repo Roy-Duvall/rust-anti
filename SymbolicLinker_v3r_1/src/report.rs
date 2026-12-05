@@ -10,6 +10,7 @@
 use crate::error::AppError;
 use crate::executor::LinkSummary;
 use crate::linker::{LinkMode, SkipReason};
+use std::path::Path;
 
 /// Which message-box icon a report deserves. Mapped to `MB_ICON*` by the GUI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,7 +47,7 @@ impl LinkSummary {
     /// single-file run has exactly one outcome and v2.8 gave each of them a distinct
     /// one-line message, which users recognise.
     pub fn report(&self, mode: LinkMode) -> Report {
-        match mode {
+        let mut report = match mode {
             LinkMode::File => self.file_report(),
             LinkMode::Directory { recursive } => {
                 let heading = if recursive {
@@ -61,7 +62,31 @@ impl LinkSummary {
                     severity,
                 }
             }
+        };
+
+        if let Some(hint) = self.network_share_hint() {
+            report.body = format!("{hint}\n\n{}", report.body);
         }
+        report
+    }
+
+    /// Whether a failure was a reparse-point creation refused on a remote share.
+    ///
+    /// `CreateSymbolicLink` returns `ERROR_PRIVILEGE_NOT_HELD` (1314) both when this
+    /// process is not elevated *and* when the destination is on another computer whose
+    /// administrator group this account is not in. The Win32 text cannot tell the two
+    /// apart, so the path decides which explanation the user needs.
+    fn network_share_hint(&self) -> Option<&'static str> {
+        let refused_on_a_share = self
+            .failures
+            .iter()
+            .any(|failure| is_network_path(&failure.path) && is_privilege_denied(&failure.message));
+        refused_on_a_share.then_some(
+            "Cannot create symbolic links on a network share.\n\n\
+             Windows only allows this for an account with administrator rights on the \
+             computer that hosts the share. Choose a destination on a local drive, or \
+             create the links on the machine that hosts the share.",
+        )
     }
 
     /// The caption and severity for a run, derived from what actually happened.
@@ -137,6 +162,27 @@ impl LinkSummary {
             },
         }
     }
+}
+
+/// Whether `path` names a location on another computer.
+///
+/// A path is remote when it is a UNC path (`\\server\share`, `\\?\UNC\server\share`).
+/// The device and extended-length local forms (`\\.\C:`, `\\?\C:`) are not.
+fn is_network_path(path: &Path) -> bool {
+    // Normalise separators so forward-slash UNC paths are recognised too.
+    let text = path.as_os_str().to_string_lossy().replace('/', "\\");
+    if text.starts_with(r"\\?\UNC\") {
+        return true;
+    }
+    if text.starts_with(r"\\?\") || text.starts_with(r"\\.\") {
+        return false;
+    }
+    text.starts_with(r"\\")
+}
+
+/// The Win32 privilege failure, whichever way it reaches us.
+fn is_privilege_denied(message: &str) -> bool {
+    message.contains("os error 1314") || message.contains("privilege is not held")
 }
 
 /// Why a skip with no v2.8 counterpart reads the way it does.
@@ -344,6 +390,62 @@ mod tests {
         let report = failed().report(LinkMode::Directory { recursive: false });
         assert_eq!(report.title, "Operation Failed");
         assert_eq!(report.severity, Severity::Error);
+    }
+
+    /// The real-world case: a remote destination (`\\Cyberai\d\models`) refuses
+    /// `CreateSymbolicLink` with 1314 because link creation needs administrator rights on
+    /// the machine that hosts the share, not on this one. The raw Win32 text reads like a
+    /// local elevation problem, so the report must explain what it actually means.
+    #[test]
+    fn network_share_privilege_failure_explains_the_limitation() {
+        let summary = LinkSummary {
+            failures: vec![Failure {
+                path: PathBuf::from(r"\\Cyberai\d\models\models_tree.txt"),
+                message: "A required privilege is not held by the client. (os error 1314)"
+                    .to_string(),
+            }],
+            ..Default::default()
+        };
+        let report = summary.report(LinkMode::Directory { recursive: false });
+        assert_eq!(report.title, "Operation Failed");
+        assert_eq!(report.severity, Severity::Error);
+        assert!(
+            report
+                .body
+                .starts_with("Cannot create symbolic links on a network share."),
+            "got: {}",
+            report.body
+        );
+        assert!(
+            report.body.contains("local drive"),
+            "the hint must name the way out, got: {}",
+            report.body
+        );
+        assert!(
+            report.body.contains("os error 1314"),
+            "the underlying error must stay visible, got: {}",
+            report.body
+        );
+    }
+
+    /// A local 1314 is an elevation problem, not a network-share problem; blaming the
+    /// share would send the user to the wrong fix.
+    #[test]
+    fn local_privilege_failure_is_not_blamed_on_a_network_share() {
+        let summary = LinkSummary {
+            failures: vec![Failure {
+                path: PathBuf::from(r"C:\Users\someone\dest\x.txt"),
+                message: "A required privilege is not held by the client. (os error 1314)"
+                    .to_string(),
+            }],
+            ..Default::default()
+        };
+        let report = summary.report(LinkMode::File);
+        assert!(
+            !report.body.contains("network share"),
+            "got: {}",
+            report.body
+        );
     }
 
     /// The B4 case as the user sees it: overwrite is ON and a junction sits at the
